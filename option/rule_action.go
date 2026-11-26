@@ -269,6 +269,9 @@ func (r *RejectActionOptions) UnmarshalJSON(bytes []byte) error {
 type RouteActionSniff struct {
 	Sniffer badoption.Listable[string] `json:"sniffer,omitempty" enum:"tls,http,quic,dns,stun,bittorrent,dtls,ssh,rdp,ntp"`
 	Timeout badoption.Duration         `json:"timeout,omitempty"`
+	// FNode patch: the 1.11 rule action dropped the old inbound
+	// sniff_override_destination; this restores it (sniffed domain replaces the destination).
+	OverrideDestination bool `json:"override_destination,omitempty"`
 }
 
 type RouteActionResolve struct {
