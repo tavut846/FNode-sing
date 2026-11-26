@@ -47,6 +47,7 @@ type Router struct {
 	pauseManager      pause.Manager
 	trackers          []adapter.ConnectionTracker
 	platformInterface adapter.PlatformInterface
+	started           bool
 }
 
 func NewRouter(ctx context.Context, logFactory log.Factory, options option.RouteOptions, dnsOptions option.DNSOptions) *Router {
@@ -219,6 +220,7 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 		return nil
 	case adapter.StartStateStarted:
+		r.started = true
 		for _, ruleSet := range r.ruleSets {
 			ruleSet.Cleanup()
 		}
@@ -242,6 +244,109 @@ func (r *Router) AppendTracker(tracker adapter.ConnectionTracker) {
 
 func (r *Router) NeedFindProcess() bool {
 	return r.needFindProcess
+}
+
+// UpdateRules replaces the routing rules and rule-sets of a running router
+// (FNode applies panel routes without restarting). The new rules are parsed and
+// started first; on any error nothing is changed. The old ones are closed after
+// the swap.
+func (r *Router) UpdateRules(rules []option.Rule, ruleSets []option.RuleSet) error {
+	newRules := make([]adapter.Rule, 0, len(rules))
+	for i, options := range rules {
+		err := R.ValidateNoNestedRuleActions(options)
+		if err != nil {
+			return E.Cause(err, "parse rule[", i, "]")
+		}
+		rule, err := R.NewRule(r.ctx, r.logger, options, false)
+		if err != nil {
+			return E.Cause(err, "parse rule[", i, "]")
+		}
+		newRules = append(newRules, rule)
+	}
+
+	newRuleSets := make([]adapter.RuleSet, 0, len(ruleSets))
+	newRuleSetMap := make(map[string]adapter.RuleSet)
+	for i, options := range ruleSets {
+		for _, tag := range options.Tag {
+			if _, exists := newRuleSetMap[tag]; exists {
+				return E.New("duplicate rule-set tag: ", tag)
+			}
+			ruleSet, err := R.NewRuleSet(r.ctx, r.logger, tag, options)
+			if err != nil {
+				return E.Cause(err, "parse rule-set[", i, "]")
+			}
+			newRuleSets = append(newRuleSets, ruleSet)
+			newRuleSetMap[tag] = ruleSet
+		}
+	}
+
+	if !r.started {
+		r.rules = newRules
+		r.ruleSets = newRuleSets
+		r.ruleSetMap = newRuleSetMap
+		return nil
+	}
+
+	if len(newRuleSets) > 0 {
+		startContext := adapter.NewHTTPStartContext()
+		var ruleSetStartGroup task.Group
+		for i, ruleSet := range newRuleSets {
+			ruleSetInPlace := ruleSet
+			ruleSetStartGroup.Append0(func(ctx context.Context) error {
+				err := ruleSetInPlace.StartContext(ctx, startContext)
+				if err != nil {
+					return E.Cause(err, "initialize rule-set[", i, "]")
+				}
+				return nil
+			})
+		}
+		ruleSetStartGroup.Concurrency(5)
+		ruleSetStartGroup.FastFail()
+		err := ruleSetStartGroup.Run(r.ctx)
+		startContext.Close()
+		if err != nil {
+			for _, ruleSet := range newRuleSets {
+				ruleSet.Close()
+			}
+			return err
+		}
+	}
+	for i, rule := range newRules {
+		err := rule.Start()
+		if err != nil {
+			for _, started := range newRules[:i] {
+				started.Close()
+			}
+			for _, ruleSet := range newRuleSets {
+				ruleSet.Close()
+			}
+			return E.Cause(err, "initialize rule[", i, "]")
+		}
+	}
+
+	oldRules := r.rules
+	oldRuleSets := r.ruleSets
+	oldUpdater := r.ruleSetUpdater
+
+	r.rules = newRules
+	r.ruleSets = newRuleSets
+	r.ruleSetMap = newRuleSetMap
+	r.ruleSetUpdater = R.NewRuleSetUpdater(r.ctx, newRuleSets)
+	if r.ruleSetUpdater != nil {
+		r.ruleSetUpdater.Start()
+	}
+	r.network.Initialize(r.ruleSets)
+
+	if oldUpdater != nil {
+		oldUpdater.Close()
+	}
+	for _, rule := range oldRules {
+		rule.Close()
+	}
+	for _, ruleSet := range oldRuleSets {
+		ruleSet.Close()
+	}
+	return nil
 }
 
 func (r *Router) NeedFindNeighbor() bool {
