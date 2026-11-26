@@ -23,6 +23,11 @@ type Manager struct {
 	outboundByTag           map[string]adapter.Outbound
 	defaultOutbound         adapter.Outbound
 	defaultOutboundFallback func() (adapter.Outbound, error)
+	// started is true once the box finished starting; outbounds created after
+	// that (FNode applies panel outbounds at runtime) are started here, each in
+	// its own scope so Remove can close just that outbound.
+	started bool
+	scopes  map[adapter.Outbound]*adapter.Scope
 }
 
 func NewManager(registry adapter.OutboundRegistry, endpoint adapter.EndpointManager, defaultTag string) *Manager {
@@ -31,6 +36,7 @@ func NewManager(registry adapter.OutboundRegistry, endpoint adapter.EndpointMana
 		endpoint:      endpoint,
 		defaultTag:    defaultTag,
 		outboundByTag: make(map[string]adapter.Outbound),
+		scopes:        make(map[adapter.Outbound]*adapter.Scope),
 	}
 }
 
@@ -39,6 +45,16 @@ func (m *Manager) Initialize(defaultOutboundFallback func() (adapter.Outbound, e
 }
 
 func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage == adapter.StartStateInitialize {
+		scope.Add(m.closeRuntime)
+	}
+	if stage == adapter.StartStateStarted {
+		defer func() {
+			m.access.Lock()
+			m.started = true
+			m.access.Unlock()
+		}()
+	}
 	m.access.Lock()
 	if stage == adapter.StartStateInitialize {
 		if m.defaultTag != "" && m.defaultOutbound == nil {
@@ -77,6 +93,19 @@ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}
 	}
 	return nil
+}
+
+func (m *Manager) closeRuntime() error {
+	m.access.Lock()
+	m.started = false
+	scopes := m.scopes
+	m.scopes = make(map[adapter.Outbound]*adapter.Scope)
+	m.access.Unlock()
+	var err error
+	for _, scope := range scopes {
+		err = E.Append(err, scope.Close(), func(err error) error { return err })
+	}
+	return err
 }
 
 func (m *Manager) startOutbounds(scope *adapter.Scope, outbounds []adapter.Outbound) error {
@@ -166,6 +195,8 @@ func (m *Manager) Default() adapter.Outbound {
 	return m.defaultOutbound
 }
 
+// Create adds an outbound. After the box has started the outbound is started at
+// once, and an existing outbound with the same tag is replaced.
 func (m *Manager) Create(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, inboundType string, options any) error {
 	if tag == "" {
 		return os.ErrInvalid
@@ -175,15 +206,91 @@ func (m *Manager) Create(ctx context.Context, router adapter.Router, logger log.
 		return err
 	}
 	m.access.Lock()
-	defer m.access.Unlock()
-	_, loaded := m.outboundByTag[tag]
-	if loaded {
-		return E.New("duplicate outbound tag: ", tag)
+	started := m.started
+	m.access.Unlock()
+	var scope *adapter.Scope
+	if started {
+		if lifecycle, isLifecycle := outbound.(adapter.Lifecycle); isLifecycle {
+			scope = adapter.NewScope(ctx, logger)
+			name := "outbound/" + outbound.Type() + "[" + tag + "]"
+			for _, stage := range adapter.ListStartStages {
+				if err = scope.Start(name, lifecycle, stage); err != nil {
+					scope.Close()
+					return err
+				}
+			}
+		}
+	}
+	m.access.Lock()
+	if existing, exists := m.outboundByTag[tag]; exists {
+		m.removeLocked(existing)
+		oldScope := m.scopes[existing]
+		delete(m.scopes, existing)
+		m.access.Unlock()
+		if oldScope != nil {
+			err = oldScope.Close()
+		} else if started {
+			err = common.Close(existing)
+		}
+		m.access.Lock()
+		if err != nil {
+			logger.Warn(E.Cause(err, "close replaced outbound[", tag, "]"))
+		}
 	}
 	m.outbounds = append(m.outbounds, outbound)
 	m.outboundByTag[tag] = outbound
+	if scope != nil {
+		m.scopes[outbound] = scope
+	}
 	if tag == m.defaultTag || (m.defaultTag == "" && m.defaultOutbound == nil) {
 		m.defaultOutbound = outbound
 	}
+	m.access.Unlock()
 	return nil
+}
+
+func (m *Manager) removeLocked(outbound adapter.Outbound) {
+	delete(m.outboundByTag, outbound.Tag())
+	index := common.Index(m.outbounds, func(it adapter.Outbound) bool {
+		return it == outbound
+	})
+	if index != -1 {
+		m.outbounds = append(m.outbounds[:index:index], m.outbounds[index+1:]...)
+	}
+	if m.defaultOutbound == outbound {
+		if len(m.outbounds) > 0 {
+			m.defaultOutbound = m.outbounds[0]
+		} else {
+			m.defaultOutbound = nil
+		}
+	}
+}
+
+// Remove stops and forgets an outbound; it refuses while another outbound
+// depends on it.
+func (m *Manager) Remove(tag string) error {
+	m.access.Lock()
+	outbound, found := m.outboundByTag[tag]
+	if !found {
+		m.access.Unlock()
+		return os.ErrInvalid
+	}
+	var dependBy []string
+	for _, other := range m.outbounds {
+		if other != outbound && common.Contains(other.Dependencies(), tag) {
+			dependBy = append(dependBy, other.Tag())
+		}
+	}
+	if len(dependBy) > 0 {
+		m.access.Unlock()
+		return E.New("outbound[", tag, "] is depended by ", strings.Join(dependBy, ", "))
+	}
+	m.removeLocked(outbound)
+	scope := m.scopes[outbound]
+	delete(m.scopes, outbound)
+	m.access.Unlock()
+	if scope != nil {
+		return scope.Close()
+	}
+	return common.Close(outbound)
 }
