@@ -1,31 +1,38 @@
-# sing-box
+# FNode-sing
 
-The universal proxy platform.
+A [sing-box](https://github.com/SagerNet/sing-box) fork carrying the small patch set that
+[FNode](https://github.com/tavut846/FNode) (a node agent between an Xboard panel and sing-box)
+needs. It is **not** an official sing-box release and has no affiliation with the sing-box authors.
+FNode uses it through a `replace` in its `go.mod`; the Go module path stays
+`github.com/sagernet/sing-box`.
 
-[![Packaging status](https://repology.org/badge/vertical-allrepos/sing-box.svg)](https://repology.org/project/sing-box/versions)
+## Branches and tags
 
-## Documentation
+| Branch | Base | Use |
+| --- | --- | --- |
+| `fnode` (default) | upstream `v1.15.0-alpha.13` (**alpha**) | tags `v1.15.0-alpha.13-fnode.N` |
+| `fnode-1.14` | upstream `v1.14.4` (latest stable) | tags `v1.14.4-fnode.N` |
 
-https://sing-box.sagernet.org
+## Patches (one commit each, on top of the upstream tag)
+
+1. `adapter`: `Remove()` and start-after-boot for the inbound and outbound managers, so nodes and
+   panel outbounds can be added, replaced and removed while the box runs.
+2. `route`: `Router.UpdateRules` swaps rules and rule-sets at runtime; on an error nothing changes.
+3. `protocol`: `UpdateUsers` on inbounds (`adapter.UpdatableInbound[T]`,
+   `UpdatableShadowsocksInbound`) to replace the user list without recreating the inbound.
+4. `route`: `override_destination` on the `sniff` rule action (restores the old inbound
+   `sniff_override_destination`).
+
+`git log upstream-tag..fnode` shows exactly these commits. Rebase them onto a newer upstream tag
+to update.
 
 ## License
 
-```
-Copyright (C) 2022 by nekohasekai <contact-sagernet@sekai.icu>
+Same as upstream: GNU General Public License v3.0 or later, with sing-box's additional term that
+no derivative work may use the name or imply association with the application without prior
+consent (see `LICENSE`). The corresponding source of any FNode build is this repository at the tag
+named in FNode's `go.mod`.
 
-This program is free software: you can redistribute it and/or modify
-it under the terms of the GNU General Public License as published by
-the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version.
+## Upstream README
 
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-GNU General Public License for more details.
-
-You should have received a copy of the GNU General Public License
-along with this program. If not, see <http://www.gnu.org/licenses/>.
-
-In addition, no derivative work may use the name or imply association
-with this application without prior consent.
-```
+See https://sing-box.sagernet.org and https://github.com/SagerNet/sing-box.
